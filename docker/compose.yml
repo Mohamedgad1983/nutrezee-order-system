@@ -31,6 +31,12 @@ services:
     environment:
       DATABASE_URL: postgres://nutrezee:nutrezee@postgres:5432/nutrezee
       PORT: "3000"
+    # A name only this API answers to. The admin proxy targets it instead of "api", which other
+    # projects on a shared Docker network may also use (see docker/nginx.admin.conf).
+    networks:
+      default:
+        aliases:
+          - nutrezee-api
     ports:
       - "3000:3000"
     depends_on:
