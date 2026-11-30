@@ -27,7 +27,7 @@ const adminGateway = readFileSync(new URL('../../../docker/nginx.admin.conf', im
 describe('TS-U A28/A43/A44/A45 Fleet-Ops extension boundary', () => {
   it('is a separately identifiable supported Fleetbase Ember extension', () => {
     expect(packageJson.name).toBe('@nutrezee/fleetops-labels-engine');
-    expect(packageJson.version).toBe('0.3.33');
+    expect(packageJson.version).toBe('0.3.35');
     expect(extensionJson.version).toBe(packageJson.version);
     expect(packageJson.keywords).toContain('fleetbase-extension');
     expect(packageJson.keywords).toContain('ember-engine');
@@ -403,5 +403,67 @@ describe('TS-U A28/A43/A44/A45 Fleet-Ops extension boundary', () => {
     expect(template).toContain('No dish detail recorded for this date');
     expect(template).toContain('No authoritative dish detail is recorded');
     expect(normalize).toContain("nutritionMissing: document?.meal_source === 'no_dish_source'");
+  });
+});
+
+describe('TS-U A108 data status line wording', () => {
+  const start = normalize.indexOf('const FRESHNESS_STALE_MS');
+  const end = normalize.indexOf('export default function normalizeLabel');
+  const describeFreshness = new Function(
+    `${normalize.slice(start, end).replace('export function', 'function')}; return describeFreshness;`,
+  )() as (freshness: unknown, now?: number) => string;
+  const now = Date.parse('2026-11-30T04:55:00Z');
+
+  it('says the data is up to date and that an old app edit time is not a delay', () => {
+    const line = describeFreshness(
+      { last_checked_at: '2026-11-30T04:50:00Z', last_change_at: '2026-11-29T14:46:00Z' },
+      now,
+    );
+    expect(line).toContain('✔ Orders data is up to date — checked 30 Nov, 07:50 (Kuwait)');
+    expect(line).toContain('no changes in the app since 29 Nov, 17:46');
+    expect(line).toContain('البيانات محدَّثة');
+    expect(line).not.toContain('last change');
+  });
+
+  it('prints Kuwait time without Intl, which the Console polyfill forces to UTC', () => {
+    expect(normalize.slice(start, end)).not.toContain('new Intl.');
+    const realIntl = globalThis.Intl;
+    // The Console's polyfill ignores timeZone and locale; the line must not depend on it at all.
+    (globalThis as { Intl: unknown }).Intl = { DateTimeFormat: () => ({ format: () => 'Nov 30, 04:50 AM' }) };
+    try {
+      const line = describeFreshness(
+        { last_checked_at: '2026-11-30T21:50:00Z', last_change_at: '2026-11-30T20:59:00Z' },
+        Date.parse('2026-11-30T21:55:00Z'),
+      );
+      expect(line).toContain('checked 01 Dec, 00:50 (Kuwait)');
+      expect(line).toContain('since 30 Nov, 23:59');
+    } finally {
+      (globalThis as { Intl: unknown }).Intl = realIntl;
+    }
+  });
+
+  it('warns only when the last check itself is old', () => {
+    const line = describeFreshness(
+      { last_checked_at: '2026-11-30T01:00:00Z', last_change_at: '2026-11-29T14:46:00Z' },
+      now,
+    );
+    expect(line).toContain('⚠ Orders data was last checked 30 Nov, 04:00 (Kuwait) — it may be old');
+    expect(line).not.toContain('up to date');
+  });
+
+  it('keeps the not-synced and no-change-time cases readable', () => {
+    expect(describeFreshness(null, now)).toContain('not synced yet for this date');
+    const line = describeFreshness({ last_checked_at: '2026-11-30T04:50:00Z', last_change_at: null }, now);
+    expect(line).toContain('up to date — checked 30 Nov, 07:50 (Kuwait)');
+    expect(line).not.toContain('since');
+  });
+});
+
+describe('TS-U A108 admin proxy reaches only the Nutrezee API', () => {
+  it('targets the API by its own alias, never the shared name "api"', () => {
+    const compose = readFileSync(new URL('../../../docker/compose.yml', import.meta.url), 'utf8');
+    expect(adminGateway).not.toContain('proxy_pass http://api:3000');
+    expect(adminGateway.match(/proxy_pass http:\/\/nutrezee-api:3000;/g)).toHaveLength(2);
+    expect(compose).toMatch(/aliases:\n\s+- nutrezee-api\n/);
   });
 });
