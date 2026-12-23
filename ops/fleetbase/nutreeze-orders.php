@@ -1743,6 +1743,66 @@ function applyAreaMoves(array $dailyRows, array $moves, array $drivers): array
     return ['rows' => $dailyRows, 'moved' => $moved, 'skipped' => $skipped];
 }
 
+/**
+ * A118 (owner, 2026-12-20) — evening area list. A "Before 1 day" delivery goes out with the
+ * evening shift, whose drivers cover different areas from the morning shift. For those rows only,
+ * the driver is the evening driver of the row's area; every other row keeps Partner's driver.
+ * Same row shape as an area move (the legacy driver is kept beside it). An area that is not in the
+ * list, a target that is not a mapped driver, or a row Partner left without a driver is untouched.
+ */
+function applyEveningAreas(array $dailyRows, string $path, string $deliveryDate, array $drivers): array
+{
+    $config = json_decode((string) file_get_contents($path), true);
+    if (!is_array($config) || !is_array($config['areas'] ?? null) || !is_string($config['effective_from'] ?? null)) {
+        throw new RuntimeException('evening_areas_shape');
+    }
+    if (strcmp($deliveryDate, $config['effective_from']) < 0) {
+        return ['rows' => $dailyRows, 'moved' => 0, 'kept' => 0, 'unlisted' => 0, 'active' => false];
+    }
+    $slot = areaMoveKey(is_string($config['time_slot_title'] ?? null) ? $config['time_slot_title'] : 'before 1 day');
+    // The daily-deliveries feed does not carry the "Before 1 day" slot; the hourly A111 job stores
+    // Partner's live slot per order number for the date. Without that file the day follows Partner.
+    $timesPath = __DIR__ . '/state/a111-times-' . $deliveryDate . '.json';
+    $timesData = is_file($timesPath) ? json_decode((string) file_get_contents($timesPath), true) : null;
+    if (!is_array($timesData) || ($timesData['date'] ?? null) !== $deliveryDate || !is_array($timesData['times'] ?? null)) {
+        return ['rows' => $dailyRows, 'moved' => 0, 'kept' => 0, 'unlisted' => 0, 'active' => false];
+    }
+    $times = $timesData['times'];
+    $partnerIdByPublicId = [];
+    foreach ($drivers as $driver) {
+        if (is_string($driver['public_id'] ?? null) && is_string($driver['partner_driver_id'] ?? null)) {
+            $partnerIdByPublicId[$driver['public_id']] = $driver['partner_driver_id'];
+        }
+    }
+    $moved = 0;
+    $kept = 0;
+    $unlisted = 0;
+    foreach ($dailyRows as $index => $row) {
+        $title = $times[(string) ($row['order_number'] ?? '')] ?? null;
+        $title = is_string($title) ? $title : null;
+        $legacyDriver = $row['partner_driver_id'] ?? null;
+        if ($title === null || areaMoveKey($title) !== $slot || $legacyDriver === null) {
+            continue;
+        }
+        $targetPublicId = $config['areas'][areaMoveKey($row['routing_area'] ?? null)] ?? null;
+        if (!is_string($targetPublicId) || !isset($partnerIdByPublicId[$targetPublicId])) {
+            $unlisted++;
+            continue;
+        }
+        $target = $partnerIdByPublicId[$targetPublicId];
+        if ($target === $legacyDriver) {
+            $kept++;
+            continue;
+        }
+        $row['legacy_partner_driver_id'] = $row['legacy_partner_driver_id'] ?? $legacyDriver;
+        $row['partner_driver_id'] = $target;
+        $row['partner_driver_name'] = null;
+        $dailyRows[$index] = $row;
+        $moved++;
+    }
+    return ['rows' => $dailyRows, 'moved' => $moved, 'kept' => $kept, 'unlisted' => $unlisted, 'active' => true];
+}
+
 function applyPartnerDriverAssignments(array $dailyRows, array $drivers): array
 {
     $byPartnerId = [];
@@ -2109,6 +2169,43 @@ function applyLegacyScreenMembership(array $dailyRows, array $screen): array
 }
 
 /** A70.7: a source-missing tombstone that never entered the operational lifecycle. */
+function isDailyFrozenOrder(object $order): bool
+{
+    return (bool) $order->started
+        || $order->started_at !== null
+        || (string) $order->status === 'completed';
+}
+
+/**
+ * A119 (2026-12-23) - a job the driver already started or completed is history: the sync leaves it
+ * exactly as it is and carries on with the rest of the day. Before A119 one order completed ahead of
+ * its delivery day (34151 for 24 Dec, 34240 for 26 Dec) stopped every sync of that whole day.
+ */
+function splitDailyFrozenRows(string $prefix, array $dailyRows, string $companyUuid): array
+{
+    $frozenIds = [];
+    $orders = Order::withoutGlobalScopes()
+        ->where('company_uuid', $companyUuid)
+        ->where('internal_id', 'like', $prefix . '-ORDER-%')
+        ->whereNull('deleted_at')
+        ->get(['internal_id', 'status', 'started', 'started_at']);
+    foreach ($orders as $order) {
+        if (isDailyFrozenOrder($order)) {
+            $frozenIds[(string) $order->internal_id] = true;
+        }
+    }
+    $rows = [];
+    $frozenNumbers = [];
+    foreach ($dailyRows as $row) {
+        if (isset($frozenIds[$prefix . '-ORDER-' . $row['order_id']])) {
+            $frozenNumbers[] = (string) $row['order_number'];
+            continue;
+        }
+        $rows[] = $row;
+    }
+    return ['rows' => $rows, 'frozen_numbers' => $frozenNumbers];
+}
+
 function isReactivatableMissingTombstone(object $order): bool
 {
     $meta = metaArray($order->meta);
@@ -2207,8 +2304,8 @@ function guardDailyOperationalRows(
                 || ($meta['integration_prefix'] ?? null) !== $prefix) {
                 throw new RuntimeException('daily_foreign_order');
             }
-            if ((bool) $order->started || $order->started_at !== null) {
-                throw new RuntimeException('daily_started_source_missing');
+            if (isDailyFrozenOrder($order)) {
+                continue; // A119: started or completed jobs are never touched.
             }
             if (!in_array((string) $order->status, ['created', 'dispatched', 'canceled'], true)) {
                 throw new RuntimeException('daily_missing_source_state_guard');
@@ -4201,8 +4298,8 @@ final class DailyDispatchWriter
                 || ($meta['integration_prefix'] ?? null) !== $this->prefix) {
                 throw new RuntimeException('daily_foreign_order');
             }
-            if ((bool) $order->started || $order->started_at !== null) {
-                throw new RuntimeException('daily_started_source_missing');
+            if (isDailyFrozenOrder($order)) {
+                continue; // A119: started or completed jobs are never touched.
             }
             if (!in_array((string) $order->status, ['created', 'dispatched', 'canceled'], true)) {
                 throw new RuntimeException('daily_missing_source_state_guard');
@@ -4617,7 +4714,8 @@ final class DailyDispatchWriter
             throw new RuntimeException('daily_verify_order_reconciliation');
         }
         $missingTombstones = $prefixOrders->filter(
-            fn (Order $order): bool => !isset($expectedIdLookup[(string) $order->internal_id]),
+            fn (Order $order): bool => !isset($expectedIdLookup[(string) $order->internal_id])
+                && !isDailyFrozenOrder($order),
         );
         foreach ($missingTombstones as $order) {
             $meta = metaArray($order->meta);
@@ -5988,6 +6086,24 @@ try {
                 safeLog('area_moves_ignored', ['delivery_date' => $deliveryDate, 'reason' => $areaMoveError->getMessage()]);
             }
         }
+        // A118: evening drivers for "Before 1 day" rows. Never for a cancel-only run (that run must
+        // not touch drivers). Any problem is reported and ignored: the day then follows Partner.
+        $eveningAreasPath = __DIR__ . '/config/nutreeze-evening-areas.json';
+        if (!isset($options['cancel-only']) && is_file($eveningAreasPath)) {
+            try {
+                $eveningAreas = applyEveningAreas($dailyRows, $eveningAreasPath, $deliveryDate, $drivers);
+                $dailyRows = $eveningAreas['rows'];
+                safeLog('evening_areas_applied', [
+                    'delivery_date' => $deliveryDate,
+                    'active' => $eveningAreas['active'],
+                    'moved' => $eveningAreas['moved'],
+                    'kept' => $eveningAreas['kept'],
+                    'unlisted' => $eveningAreas['unlisted'],
+                ]);
+            } catch (Throwable $eveningAreasError) {
+                safeLog('evening_areas_ignored', ['delivery_date' => $deliveryDate, 'reason' => 'evening_areas_error']);
+            }
+        }
         $partnerDriverAssignment = applyPartnerDriverAssignments($dailyRows, $drivers);
         $dailyRows = $partnerDriverAssignment['rows'];
         $locationCaptures = [];
@@ -6256,6 +6372,17 @@ try {
             exit(0);
         }
         $pickup = loadPickupConfig($pickupConfigPath);
+        $sourceOrderCount = count($dailyRows);
+        $frozenSplit = splitDailyFrozenRows($prefix, $dailyRows, $companyUuid);
+        $dailyRows = $frozenSplit['rows'];
+        if ($frozenSplit['frozen_numbers'] !== []) {
+            // Order numbers only; no customer data.
+            safeLog('daily_started_orders_left_as_is', [
+                'delivery_date' => $deliveryDate,
+                'count' => count($frozenSplit['frozen_numbers']),
+                'order_numbers' => array_slice($frozenSplit['frozen_numbers'], 0, 50),
+            ]);
+        }
         guardDailyOperationalRows($prefix, $dailyRows, $drivers, $companyUuid, $allowAddressCall);
         $baseRows = dailyRowsForBaseWriter($dailyRows);
 
@@ -6292,7 +6419,8 @@ try {
         safeLog('complete', [
             'dry_run' => false,
             'delivery_date' => $deliveryDate,
-            'source_orders' => count($dailyRows),
+            'source_orders' => $sourceOrderCount,
+            'started_orders_left_as_is' => count($frozenSplit['frozen_numbers']),
             'assigned_orders' => $routableCount,
             'held_orders' => $heldCount,
             'verified' => true,
