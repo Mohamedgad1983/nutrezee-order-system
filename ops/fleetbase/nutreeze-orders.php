@@ -2206,6 +2206,82 @@ function splitDailyFrozenRows(string $prefix, array $dailyRows, string $companyU
     return ['rows' => $rows, 'frozen_numbers' => $frozenNumbers];
 }
 
+/**
+ * A121 (2026-12-27) - a "not delivered" job whose plan moved to another driver goes out again with
+ * that driver. 34344 (27 Dec): the evening driver tried it, nobody answered, the customer moved to
+ * the morning slot, and A119 kept it on the evening driver. Only a job the driver closed as not
+ * delivered qualifies; a job on the road or completed stays frozen.
+ */
+function shouldReopenReplanned(string $status, ?string $assignedDriver, ?string $plannedDriver, bool $slotKnown): bool
+{
+    return $status === 'not_delivered'
+        && $slotKnown
+        && $assignedDriver !== null
+        && $plannedDriver !== null
+        && $plannedDriver !== $assignedDriver;
+}
+
+/** @return list<string> source order numbers reopened (no customer data) */
+function reopenReplannedNotDelivered(
+    string $prefix,
+    array $dailyRows,
+    array $drivers,
+    string $companyUuid,
+    bool $allowAddressCall,
+    string $deliveryDate,
+): array {
+    $today = (new DateTimeImmutable('now', new DateTimeZone('Asia/Kuwait')))->format('Y-m-d');
+    if (strcmp($deliveryDate, $today) < 0) {
+        return [];
+    }
+    // Without the day's slots an evening row falls back to the morning driver, which would look like
+    // a new plan. No slot for the order: leave it as it is.
+    $timesPath = __DIR__ . '/state/a111-times-' . $deliveryDate . '.json';
+    $timesData = is_file($timesPath) ? json_decode((string) file_get_contents($timesPath), true) : null;
+    if (!is_array($timesData) || ($timesData['date'] ?? null) !== $deliveryDate || !is_array($timesData['times'] ?? null)) {
+        return [];
+    }
+    $rowsByInternalId = [];
+    foreach ($dailyRows as $row) {
+        $rowsByInternalId[$prefix . '-ORDER-' . $row['order_id']] = $row;
+    }
+    return DB::transaction(function () use ($prefix, $rowsByInternalId, $drivers, $companyUuid, $allowAddressCall, $timesData): array {
+        $reopened = [];
+        $orders = Order::withoutGlobalScopes()
+            ->where('company_uuid', $companyUuid)
+            ->where('internal_id', 'like', $prefix . '-ORDER-%')
+            ->where('status', 'not_delivered')
+            ->whereNull('deleted_at')
+            ->lockForUpdate()
+            ->get();
+        foreach ($orders as $order) {
+            $row = $rowsByInternalId[(string) $order->internal_id] ?? null;
+            $meta = metaArray($order->meta);
+            if ($row === null
+                || ($meta['integration_owner'] ?? null) !== 'nutreeze_partner_orders'
+                || ($meta['integration_prefix'] ?? null) !== $prefix) {
+                continue;
+            }
+            $planned = allocateDailyDrivers([$row], $drivers, $allowAddressCall)['assignments'][(string) $row['order_id']] ?? null;
+            $slotKnown = is_string($timesData['times'][(string) $row['order_number']] ?? null);
+            if (!shouldReopenReplanned((string) $order->status, $order->driver_assigned_uuid, $planned, $slotKnown)) {
+                continue;
+            }
+            // Tracking history is left alone: the writer points it back at its one DISPATCHED row.
+            $order->fill([
+                'driver_assigned_uuid' => $planned,
+                'status' => 'dispatched',
+                'dispatched' => true,
+                'started' => false,
+                'started_at' => null,
+            ]);
+            saveWithoutActivity($order);
+            $reopened[] = (string) $row['order_number'];
+        }
+        return $reopened;
+    });
+}
+
 function isReactivatableMissingTombstone(object $order): bool
 {
     $meta = metaArray($order->meta);
@@ -5542,6 +5618,14 @@ function runSelfTest(): array
         || isReactivatableMissingTombstone((object) array_replace((array) $tombstone, ['meta' => ['hold_reason' => 'source_order_canceled']]))) {
         throw new RuntimeException('self_test_missing_tombstone_reactivation');
     }
+    if (!shouldReopenReplanned('not_delivered', 'evening', 'morning', true)
+        || shouldReopenReplanned('not_delivered', 'evening', 'evening', true)
+        || shouldReopenReplanned('not_delivered', 'evening', 'morning', false)
+        || shouldReopenReplanned('not_delivered', 'evening', null, true)
+        || shouldReopenReplanned('completed', 'evening', 'morning', true)
+        || shouldReopenReplanned('dispatched', 'evening', 'morning', true)) {
+        throw new RuntimeException('self_test_reopen_replanned');
+    }
     $screenNumbers = ['DELIVERY-31', 'DELIVERY-33'];
     sort($screenNumbers, SORT_STRING);
     $screen = validateLegacyScreenManifest([
@@ -6373,6 +6457,19 @@ try {
         }
         $pickup = loadPickupConfig($pickupConfigPath);
         $sourceOrderCount = count($dailyRows);
+        try {
+            $reopenedNumbers = reopenReplannedNotDelivered($prefix, $dailyRows, $drivers, $companyUuid, $allowAddressCall, $deliveryDate);
+            if ($reopenedNumbers !== []) {
+                safeLog('daily_not_delivered_reopened', [
+                    'delivery_date' => $deliveryDate,
+                    'count' => count($reopenedNumbers),
+                    'order_numbers' => array_slice($reopenedNumbers, 0, 50),
+                ]);
+            }
+        } catch (Throwable $reopenError) {
+            // Never stops the day: the order then stays frozen, as before A121.
+            safeLog('daily_not_delivered_reopen_ignored', ['delivery_date' => $deliveryDate, 'reason' => 'reopen_error']);
+        }
         $frozenSplit = splitDailyFrozenRows($prefix, $dailyRows, $companyUuid);
         $dailyRows = $frozenSplit['rows'];
         if ($frozenSplit['frozen_numbers'] !== []) {
